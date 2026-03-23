@@ -57,18 +57,28 @@ Depending on your driver and CUDA version you need to select the appropriate bas
 
 ### Subscribed Topics
 
-- `~/input/image` (sensor_msgs/msg/Image): Input camera image (supports raw and compressed transport via [image_transport](https://wiki.ros.org/image_transport))
-- `~/input/camera_info` (sensor_msgs/msg/CameraInfo): Camera calibration info
+- `input_image_topic` (sensor_msgs/msg/Image, default `/camera/image_raw`): Input raw camera image
+- `input_camera_info_topic` (sensor_msgs/msg/CameraInfo, default `/camera/camera_info`): Camera calibration info
 
 ### Published Topics  
 
-- `~/output/depth_image` (sensor_msgs/msg/Image): Depth image (32FC1 format)
-- `~/output/point_cloud` (sensor_msgs/msg/PointCloud2): Generated point cloud
-- `~/output/depth_image_debug` (sensor_msgs/msg/Image): Debug depth visualization (if enabled)
+- `output_depth_topic` (sensor_msgs/msg/Image, default `/depth_anything_v3/output/depth_image`): Depth image (32FC1 format)
+- `output_point_cloud_topic` (sensor_msgs/msg/PointCloud2, default `/depth_anything_v3/output/point_cloud`): Generated point cloud
+- `output_depth_debug_topic` (sensor_msgs/msg/Image, default `/depth_anything_v3/output/depth_image_debug`): Debug depth visualization (if enabled)
 
 ## Parameters
 
-All parameters can be configured via `config/depth_anything_v3.param.yaml` or passed at launch time.
+All parameters can be configured via `config/depth_anything_v3.param.yaml`. The launch file exposes only `params_file` and `namespace`.
+
+### Topic Overrides
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `input_image_topic` | string | `""` | Optional raw image topic override. Blank falls back to `/camera/image_raw`. |
+| `input_camera_info_topic` | string | `""` | Optional camera info topic override. Blank falls back to `/camera/camera_info`. |
+| `output_depth_topic` | string | `""` | Optional depth image output topic override. Blank falls back to `/depth_anything_v3/output/depth_image`. |
+| `output_point_cloud_topic` | string | `""` | Optional point cloud output topic override. Blank falls back to `/depth_anything_v3/output/point_cloud`. |
+| `output_depth_debug_topic` | string | `""` | Optional debug depth output topic override. Blank falls back to `/depth_anything_v3/output/depth_image_debug`. |
 
 ### Model Configuration
 
@@ -113,14 +123,31 @@ All parameters can be configured via `config/depth_anything_v3.param.yaml` or pa
 ros2 launch depth_anything_v3 depth_anything_v3.launch.py
 ```
 
-### With Custom Topics
+### With Namespace
 
 ```bash
 ros2 launch depth_anything_v3 depth_anything_v3.launch.py \
-    input_image_topic:=/your_camera/image_raw \
-    input_camera_info_topic:=/your_camera/camera_info \
-    output_depth_topic:=/depth_anything_v3/depth \
-    output_point_cloud_topic:=/depth_anything_v3/points
+    namespace:=perception
+```
+
+### With Custom Topics
+
+Edit `config/depth_anything_v3.param.yaml` or create a copy and set any of these optional overrides:
+
+```yaml
+depth_anything_v3:
+  ros__parameters:
+    input_image_topic: /your_camera/image_raw
+    input_camera_info_topic: /your_camera/camera_info
+    output_depth_topic: /depth_anything_v3/depth
+    output_point_cloud_topic: /depth_anything_v3/points
+```
+
+Then launch with that params file:
+
+```bash
+ros2 launch depth_anything_v3 depth_anything_v3.launch.py \
+    params_file:=/path/to/custom_depth_anything_v3.param.yaml
 ```
 
 ### With Debug Enabled

@@ -20,17 +20,15 @@
 #else
 #include <cv_bridge/cv_bridge.h>
 #endif
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <opencv2/opencv.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <string>
-#include <image_transport/subscriber_filter.hpp>
-#include <message_filters/subscriber.h>
-#include <message_filters/synchronizer.h>
-#include <message_filters/sync_policies/approximate_time.h>
 
 #include "depth_anything_v3/tensorrt_depth_anything.hpp"
 
@@ -45,6 +43,11 @@ public:
   {
     std::string onnx_path{};
     std::string precision{};
+    std::string input_image_topic{};
+    std::string input_camera_info_topic{};
+    std::string output_depth_topic{};
+    std::string output_point_cloud_topic{};
+    std::string output_depth_debug_topic{};
     bool enable_debug{};
     std::string debug_colormap{};
     std::string debug_filepath{};
@@ -58,19 +61,18 @@ public:
   };
 
 private:
-  // Synchronized subscribers for image (via image_transport) and camera_info
-  image_transport::SubscriberFilter sub_image_;
-  std::shared_ptr<message_filters::Subscriber<sensor_msgs::msg::CameraInfo>> sub_camera_info_;
-  
-  // Use approximate time synchronizer for more flexible timing
-  typedef message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::Image, sensor_msgs::msg::CameraInfo> ApproxSyncPolicy;
-  std::shared_ptr<message_filters::Synchronizer<ApproxSyncPolicy>> sync_;
-  
-  // Debug subscribers (separate from sync)
-  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr debug_image_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr debug_camera_info_sub_;
+  // Input subscriptions
+  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr sub_image_;
+  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr sub_camera_info_;
+
+  // Queues used to pair image and camera info without image_transport/message_filters.
+  std::deque<sensor_msgs::msg::Image::ConstSharedPtr> pending_images_;
+  std::deque<sensor_msgs::msg::CameraInfo::ConstSharedPtr> pending_camera_infos_;
+  std::mutex sync_mutex_;
 
   // Callbacks
+  void onImage(const sensor_msgs::msg::Image::ConstSharedPtr & image_msg);
+  void onCameraInfo(const sensor_msgs::msg::CameraInfo::ConstSharedPtr & camera_info_msg);
   void onImageCameraInfo(
     const sensor_msgs::msg::Image::ConstSharedPtr & image_msg,
     const sensor_msgs::msg::CameraInfo::ConstSharedPtr & camera_info_msg);

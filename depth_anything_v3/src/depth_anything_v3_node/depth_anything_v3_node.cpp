@@ -14,7 +14,9 @@
 
 #include "depth_anything_v3/depth_anything_v3_node.hpp"
 
+#include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,6 +28,14 @@
 
 namespace
 {
+constexpr std::size_t kSyncQueueSize = 10;
+constexpr std::int64_t kSyncToleranceNs = 100LL * 1000LL * 1000LL;
+constexpr char kDefaultInputImageTopic[] = "/camera/image_raw";
+constexpr char kDefaultInputCameraInfoTopic[] = "/camera/camera_info";
+constexpr char kDefaultOutputDepthTopic[] = "/depth_anything_v3/output/depth_image";
+constexpr char kDefaultOutputPointCloudTopic[] = "/depth_anything_v3/output/point_cloud";
+constexpr char kDefaultOutputDepthDebugTopic[] = "/depth_anything_v3/output/depth_image_debug";
+
 template <class T>
 bool update_param(
   const std::vector<rclcpp::Parameter> & params, const std::string & name, T & value)
@@ -41,6 +51,57 @@ bool update_param(
 
   value = itr->template get_value<T>();
   return true;
+}
+
+std::string resolve_topic_or_default(
+  const std::string & configured_topic, const char * default_topic)
+{
+  return configured_topic.empty() ? std::string(default_topic) : configured_topic;
+}
+
+template <class MsgT>
+std::int64_t stamp_to_ns(const typename MsgT::ConstSharedPtr & msg)
+{
+  return rclcpp::Time(msg->header.stamp).nanoseconds();
+}
+
+template <class MsgT>
+void trim_pending_queue(std::deque<typename MsgT::ConstSharedPtr> & queue)
+{
+  while (queue.size() > kSyncQueueSize) {
+    queue.pop_front();
+  }
+}
+
+template <class MsgT>
+typename MsgT::ConstSharedPtr take_closest_match(
+  std::deque<typename MsgT::ConstSharedPtr> & queue,
+  const builtin_interfaces::msg::Time & target_stamp)
+{
+  if (queue.empty()) {
+    return nullptr;
+  }
+
+  const auto target_ns = rclcpp::Time(target_stamp).nanoseconds();
+  auto best_it = queue.end();
+  auto best_diff = std::numeric_limits<std::int64_t>::max();
+
+  for (auto it = queue.begin(); it != queue.end(); ++it) {
+    const auto candidate_ns = stamp_to_ns<MsgT>(*it);
+    const auto diff = candidate_ns > target_ns ? candidate_ns - target_ns : target_ns - candidate_ns;
+    if (diff < best_diff) {
+      best_diff = diff;
+      best_it = it;
+    }
+  }
+
+  if (best_it == queue.end() || best_diff > kSyncToleranceNs) {
+    return nullptr;
+  }
+
+  const auto best_msg = *best_it;
+  queue.erase(best_it);
+  return best_msg;
 }
 } // namespace
 
@@ -61,6 +122,11 @@ DepthAnythingV3Node::DepthAnythingV3Node(const rclcpp::NodeOptions & node_option
   node_param_.onnx_path = declare_parameter<std::string>(
     "onnx_path", "models/DA3METRIC-LARGE.fp16-batch1.engine");
   node_param_.precision = declare_parameter<std::string>("precision", "fp16");
+  node_param_.input_image_topic = declare_parameter<std::string>("input_image_topic", "");
+  node_param_.input_camera_info_topic = declare_parameter<std::string>("input_camera_info_topic", "");
+  node_param_.output_depth_topic = declare_parameter<std::string>("output_depth_topic", "");
+  node_param_.output_point_cloud_topic = declare_parameter<std::string>("output_point_cloud_topic", "");
+  node_param_.output_depth_debug_topic = declare_parameter<std::string>("output_depth_debug_topic", "");
   
   // Debug parameters
   node_param_.enable_debug = declare_parameter<bool>("enable_debug", false);
@@ -81,40 +147,47 @@ DepthAnythingV3Node::DepthAnythingV3Node(const rclcpp::NodeOptions & node_option
 
   RCLCPP_INFO(get_logger(), "Using model file: %s", node_param_.onnx_path.c_str());
 
-  // Synchronized subscribers for image (via image_transport) and camera_info
-  // image_transport supports raw and compressed transports transparently
-  const auto transport = declare_parameter<std::string>("image_transport", "raw");
-  sub_image_.subscribe(this, "~/input/image", transport, rclcpp::SensorDataQoS().get_rmw_qos_profile());
-  sub_camera_info_ = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::CameraInfo>>(
-    this, "~/input/camera_info", rclcpp::SensorDataQoS().get_rmw_qos_profile());
-  
-  // Use approximate time synchronizer with 100ms tolerance
-  sync_ = std::make_shared<message_filters::Synchronizer<ApproxSyncPolicy>>(
-    ApproxSyncPolicy(10), sub_image_, *sub_camera_info_);
-  sync_->registerCallback(std::bind(&DepthAnythingV3Node::onImageCameraInfo, this, _1, _2));
-  
-  RCLCPP_INFO(get_logger(), "Using ApproximateTime synchronizer with queue size 10");
+  const auto input_image_topic = resolve_topic_or_default(
+    node_param_.input_image_topic, kDefaultInputImageTopic);
+  const auto input_camera_info_topic = resolve_topic_or_default(
+    node_param_.input_camera_info_topic, kDefaultInputCameraInfoTopic);
+  const auto output_depth_topic = resolve_topic_or_default(
+    node_param_.output_depth_topic, kDefaultOutputDepthTopic);
+  const auto output_point_cloud_topic = resolve_topic_or_default(
+    node_param_.output_point_cloud_topic, kDefaultOutputPointCloudTopic);
+  const auto output_depth_debug_topic = resolve_topic_or_default(
+    node_param_.output_depth_debug_topic, kDefaultOutputDepthDebugTopic);
 
-  // Debug subscribers to check if individual topics are arriving
-  debug_image_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
-    "~/input/image", rclcpp::SensorDataQoS(),
-    std::bind(&DepthAnythingV3Node::onImageDebug, this, std::placeholders::_1));
-  debug_camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
-    "~/input/camera_info", rclcpp::SensorDataQoS(),
-    std::bind(&DepthAnythingV3Node::onCameraInfoDebug, this, std::placeholders::_1));
+  sub_image_ = this->create_subscription<sensor_msgs::msg::Image>(
+    input_image_topic, rclcpp::SensorDataQoS(),
+    std::bind(&DepthAnythingV3Node::onImage, this, _1));
+  sub_camera_info_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+    input_camera_info_topic, rclcpp::SensorDataQoS(),
+    std::bind(&DepthAnythingV3Node::onCameraInfo, this, _1));
+
+  RCLCPP_INFO(
+    get_logger(),
+    "Using direct image/camera_info subscriptions with queue size %zu and %lld ms tolerance",
+    kSyncQueueSize, kSyncToleranceNs / 1000000LL);
 
   RCLCPP_INFO(get_logger(), "Depth Anything V3 TensorRT node initialized successfully");
   RCLCPP_INFO(get_logger(), "Waiting for synchronized messages on:");
-  RCLCPP_INFO(get_logger(), "  - Image topic: ~/input/image");
-  RCLCPP_INFO(get_logger(), "  - Camera info topic: ~/input/camera_info");
+  RCLCPP_INFO(get_logger(), "  - Image topic: %s", input_image_topic.c_str());
+  RCLCPP_INFO(get_logger(), "  - Camera info topic: %s", input_camera_info_topic.c_str());
 
   // Publishers
-  pub_depth_image_ = create_publisher<sensor_msgs::msg::Image>("~/output/depth_image", 1);
-  pub_point_cloud_ = create_publisher<sensor_msgs::msg::PointCloud2>("~/output/point_cloud", 1);
+  pub_depth_image_ = create_publisher<sensor_msgs::msg::Image>(output_depth_topic, 1);
+  pub_point_cloud_ = create_publisher<sensor_msgs::msg::PointCloud2>(output_point_cloud_topic, 1);
   
   if (node_param_.enable_debug) {
     pub_depth_image_debug_ = create_publisher<sensor_msgs::msg::Image>(
-      "~/output/depth_image_debug", 1);
+      output_depth_debug_topic, 1);
+  }
+
+  RCLCPP_INFO(get_logger(), "Publishing depth image on: %s", output_depth_topic.c_str());
+  RCLCPP_INFO(get_logger(), "Publishing point cloud on: %s", output_point_cloud_topic.c_str());
+  if (node_param_.enable_debug) {
+    RCLCPP_INFO(get_logger(), "Publishing debug depth image on: %s", output_depth_debug_topic.c_str());
   }
 
   // Init TensorRT model
@@ -141,14 +214,56 @@ DepthAnythingV3Node::DepthAnythingV3Node(const rclcpp::NodeOptions & node_option
   RCLCPP_INFO(get_logger(), "Finished initializing Depth Anything V3 TensorRT model");
 }
 
+void DepthAnythingV3Node::onImage(
+  const sensor_msgs::msg::Image::ConstSharedPtr & image_msg)
+{
+  onImageDebug(image_msg);
+
+  sensor_msgs::msg::CameraInfo::ConstSharedPtr camera_info_msg;
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    camera_info_msg = take_closest_match<sensor_msgs::msg::CameraInfo>(
+      pending_camera_infos_, image_msg->header.stamp);
+
+    if (!camera_info_msg) {
+      pending_images_.push_back(image_msg);
+      trim_pending_queue<sensor_msgs::msg::Image>(pending_images_);
+      return;
+    }
+  }
+
+  onImageCameraInfo(image_msg, camera_info_msg);
+}
+
+void DepthAnythingV3Node::onCameraInfo(
+  const sensor_msgs::msg::CameraInfo::ConstSharedPtr & camera_info_msg)
+{
+  onCameraInfoDebug(camera_info_msg);
+
+  sensor_msgs::msg::Image::ConstSharedPtr image_msg;
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    image_msg = take_closest_match<sensor_msgs::msg::Image>(
+      pending_images_, camera_info_msg->header.stamp);
+
+    if (!image_msg) {
+      pending_camera_infos_.push_back(camera_info_msg);
+      trim_pending_queue<sensor_msgs::msg::CameraInfo>(pending_camera_infos_);
+      return;
+    }
+  }
+
+  onImageCameraInfo(image_msg, camera_info_msg);
+}
+
 void DepthAnythingV3Node::onImageCameraInfo(
   const sensor_msgs::msg::Image::ConstSharedPtr & image_msg,
   const sensor_msgs::msg::CameraInfo::ConstSharedPtr & camera_info_msg)
 {
 
-  cv_bridge::CvImagePtr in_image_ptr;
+  cv_bridge::CvImageConstPtr in_image_ptr;
   try {
-    in_image_ptr = cv_bridge::toCvCopy(image_msg, sensor_msgs::image_encodings::BGR8);
+    in_image_ptr = cv_bridge::toCvShare(image_msg, sensor_msgs::image_encodings::BGR8);
   } catch (cv_bridge::Exception & e) {
     RCLCPP_ERROR(this->get_logger(), "cv_bridge exception: %s", e.what());
     return;
@@ -183,16 +298,15 @@ void DepthAnythingV3Node::onImageCameraInfo(
   const cv::Mat& depth_image = tensorrt_depth_anything_->getDepthImage();
   
   // Publish depth image (32FC1 format for accurate depth values)
-  cv_bridge::CvImage cv_img_depth;
-  cv_img_depth.image = depth_image;
-  cv_img_depth.encoding = "32FC1";
-  cv_img_depth.header = image_msg->header;
-  pub_depth_image_->publish(*cv_img_depth.toImageMsg());
+  auto depth_msg = std::make_unique<sensor_msgs::msg::Image>();
+  cv_bridge::CvImage(image_msg->header, "32FC1", depth_image).toImageMsg(*depth_msg);
+  pub_depth_image_->publish(std::move(depth_msg));
 
   // Publish point cloud
-  sensor_msgs::msg::PointCloud2 point_cloud = tensorrt_depth_anything_->getPointCloud();
-  point_cloud.header = image_msg->header;
-  pub_point_cloud_->publish(point_cloud);
+  auto point_cloud_msg = std::make_unique<sensor_msgs::msg::PointCloud2>(
+    tensorrt_depth_anything_->getPointCloud());
+  point_cloud_msg->header = image_msg->header;
+  pub_point_cloud_->publish(std::move(point_cloud_msg));
 
   // Publish debug depth image if enabled
   if (node_param_.enable_debug && pub_depth_image_debug_) {
@@ -244,11 +358,9 @@ void DepthAnythingV3Node::onImageCameraInfo(
     }
     
     // Publish debug image
-    cv_bridge::CvImage cv_img_debug;
-    cv_img_debug.image = depth_vis_8u;
-    cv_img_debug.encoding = "bgr8";
-    cv_img_debug.header = image_msg->header;
-    pub_depth_image_debug_->publish(*cv_img_debug.toImageMsg());
+    auto debug_msg = std::make_unique<sensor_msgs::msg::Image>();
+    cv_bridge::CvImage(image_msg->header, "bgr8", depth_vis_8u).toImageMsg(*debug_msg);
+    pub_depth_image_debug_->publish(std::move(debug_msg));
   }
 }
 
@@ -262,6 +374,11 @@ rcl_interfaces::msg::SetParametersResult DepthAnythingV3Node::onSetParam(
     // Update all parameters uniformly
     update_param(params, "onnx_path", p.onnx_path);
     update_param(params, "precision", p.precision);
+    update_param(params, "input_image_topic", p.input_image_topic);
+    update_param(params, "input_camera_info_topic", p.input_camera_info_topic);
+    update_param(params, "output_depth_topic", p.output_depth_topic);
+    update_param(params, "output_point_cloud_topic", p.output_point_cloud_topic);
+    update_param(params, "output_depth_debug_topic", p.output_depth_debug_topic);
     update_param(params, "enable_debug", p.enable_debug);
     update_param(params, "debug_colormap", p.debug_colormap);
     update_param(params, "debug_filepath", p.debug_filepath);

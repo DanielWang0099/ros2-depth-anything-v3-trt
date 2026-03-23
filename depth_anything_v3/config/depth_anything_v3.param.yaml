@@ -1,7 +1,20 @@
 depth_anything_v3:
   ros__parameters:
+    # Optional topic overrides. Leave blank to use the built-in defaults.
+    # Defaults:
+    #   input_image_topic: /camera/image_raw
+    #   input_camera_info_topic: /camera/camera_info
+    #   output_depth_topic: /depth_anything_v3/output/depth_image
+    #   output_point_cloud_topic: /depth_anything_v3/output/point_cloud
+    #   output_depth_debug_topic: /depth_anything_v3/output/depth_image_debug
+    input_image_topic: ""
+    input_camera_info_topic: ""
+    output_depth_topic: ""
+    output_point_cloud_topic: ""
+    output_depth_debug_topic: ""
+
     # Model configuration
-    onnx_path: "/docker-ros/ws/install/depth_anything_v3/share/depth_anything_v3/models/DA3METRIC-LARGE.onnx"
+    onnx_path: "src/perception/ros2-depth-anything-v3-trt/depth_anything_v3/models/DA3METRIC-LARGE.fp16-batch1.engine"
     precision: "fp16"  # fp16 or fp32
     
     # Debug configuration
